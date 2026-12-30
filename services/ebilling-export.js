@@ -276,6 +276,7 @@ export async function checkCustomerCount({ account, username, password }) {
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: loginBody.toString(),
     redirect: "manual",
+    signal: AbortSignal.timeout(30_000),
   });
   collectCookies(res.headers, jar);
   await res.text().catch(() => "");
@@ -288,6 +289,7 @@ export async function checkCustomerCount({ account, username, password }) {
     res = await fetch(new URL(location, LOGIN_URL), {
       headers: { Cookie: cookieHeaderFromJar(jar) },
       redirect: "manual",
+      signal: AbortSignal.timeout(30_000),
     });
     collectCookies(res.headers, jar);
     await res.text().catch(() => "");
@@ -301,6 +303,7 @@ export async function checkCustomerCount({ account, username, password }) {
   const pageRes = await fetch(CUSTOMERS_PAGE_URL, {
     headers: { Cookie: cookieHeaderFromJar(jar) },
     redirect: "manual",
+    signal: AbortSignal.timeout(30_000),
   });
   collectCookies(pageRes.headers, jar);
   const pageHtml = await pageRes.text();
@@ -335,6 +338,7 @@ export async function downloadExport(cookieHeader, exportUrl) {
   const res = await fetch(exportUrl, {
     headers: { Cookie: cookieHeader },
     redirect: "manual",
+    signal: AbortSignal.timeout(120_000),
   });
   if ([301, 302, 303, 307, 308].includes(res.status)) {
     throw new Error("Export eBilling diarahkan ke halaman lain (sesi mungkin kedaluwarsa). Coba sinkron ulang.");

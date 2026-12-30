@@ -61,6 +61,8 @@ function mapTicket(row: any): any {
     type: row.type,
     status: row.status,
     customerName: row.customer_name ?? row.customerName ?? "",
+    customerId: row.customer_id ?? row.customerId ?? null,
+    billingTag: row.billing_tag ?? row.billingTag ?? null,
     address: row.address ?? "",
     phone: row.phone ?? "",
     issue: row.issue ?? undefined,
@@ -89,12 +91,41 @@ function mapTicket(row: any): any {
 // ─── Full column list (reused in every SELECT) ────────────────────────────────
 const TICKET_COLS = `
   t.id, t.external_id, t.type, t.status,
-  t.customer_name, t.address, t.phone,
+  t.customer_name, t.customer_id, t.billing_tag, t.address, t.phone,
   t.package_name, t.issue, t.report,
   t.location_url, t.notes, t.technician_notes,
   t.billing_entered, t.completed_at,
   t.created_by, t.created_at, t.updated_at
 `.trim();
+
+
+/**
+ * Bila customer_id diberikan, verifikasi pelanggan ada dan lengkapi field
+ * snapshot yang kosong (nama/alamat/telepon/tag) dari data customers.
+ * Mengembalikan { customer } atau { error }.
+ */
+async function resolveCustomerSnapshot(
+  customerId: unknown,
+  fields: { customer_name?: unknown; address?: unknown; phone?: unknown; billing_tag?: unknown }
+): Promise<{ customer: any | null; error?: string }> {
+  if (customerId === undefined || customerId === null || customerId === "") {
+    return { customer: null };
+  }
+  const rows = await db.query(
+    `SELECT c.id, c.name, c.address, c.phone, bs.tag AS billing_tag
+     FROM customers c
+     JOIN billing_sources bs ON bs.id = c.billing_source_id
+     WHERE c.id = $1`,
+    [customerId]
+  );
+  if (!rows.length) return { customer: null, error: `Customer ${customerId} not found.` };
+  const c = rows[0];
+  if (!fields.customer_name) fields.customer_name = c.name;
+  if (!fields.address) fields.address = c.address;
+  if (!fields.phone) fields.phone = c.phone;
+  if (!fields.billing_tag) fields.billing_tag = c.billing_tag;
+  return { customer: c };
+}
 
 // ─── GET /api/v1/tickets ──────────────────────────────────────────────────────
 /**
@@ -255,9 +286,11 @@ router.post(
 
     // Accept both camelCase (frontend) and snake_case (API clients)
     const type = b.type;
-    const customer_name = b.customer_name ?? b.customerName;
-    const address = b.address;
-    const phone = b.phone;
+    let customer_name = b.customer_name ?? b.customerName;
+    let address = b.address;
+    let phone = b.phone;
+    const customer_id = b.customer_id ?? b.customerId ?? null;
+    let billing_tag = b.billing_tag ?? b.billingTag ?? null;
     const package_name = b.package_name ?? b.package;
     const issue = b.issue;
     const location_url = b.location_url ?? b.locationUrl;
@@ -267,8 +300,8 @@ router.post(
       b.assigned_technician_ids ?? b.assignedTechnicianIds ?? [];
     const created_by = b.created_by ?? b.createdBy;
 
-    if (!type || !customer_name || !address) {
-      fail(res, 400, "type, customer_name, and address are required.");
+    if (!type) {
+      fail(res, 400, "type is required.");
       return;
     }
 
@@ -279,14 +312,32 @@ router.post(
     }
 
     try {
+      // Lengkapi snapshot dari pelanggan billing bila customer_id diberikan
+      const snapshot = { customer_name, address, phone, billing_tag };
+      const { error: custError } = await resolveCustomerSnapshot(customer_id, snapshot);
+      if (custError) {
+        fail(res, 400, custError);
+        return;
+      }
+      customer_name = snapshot.customer_name;
+      address = snapshot.address;
+      phone = snapshot.phone;
+      billing_tag = snapshot.billing_tag || null;
+
+      if (!customer_name || !address) {
+        fail(res, 400, "customer_name and address are required (or provide customer_id).");
+        return;
+      }
+
       // Insert ticket
       const insertRows = await db.query(
         `INSERT INTO tickets
-           (type, status, customer_name, address, phone,
+           (type, status, customer_name, customer_id, billing_tag, address, phone,
             package_name, issue, location_url, notes, technician_notes, created_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
          RETURNING
-           id, external_id, type, status, customer_name, address, phone,
+           id, external_id, type, status, customer_name, customer_id, billing_tag,
+           address, phone,
            package_name, issue, location_url, notes, technician_notes,
            billing_entered, completed_at,
            created_by, created_at, updated_at`,
@@ -294,6 +345,8 @@ router.post(
           type,
           "open",
           customer_name,
+          customer_id || null,
+          billing_tag,
           address,
           phone ?? null,
           package_name ?? null,
@@ -369,6 +422,8 @@ router.patch(
       technician_notes: b.technician_notes ?? b.technicianNotes,
       billing_entered: b.billing_entered ?? b.billingEntered,
       completed_at: b.completed_at ?? b.completedAt,
+      customer_id: b.customer_id ?? b.customerId,
+      billing_tag: b.billing_tag ?? b.billingTag,
       assigned_technician_ids:
         b.assigned_technician_ids ?? b.assignedTechnicianIds,
     };
@@ -387,7 +442,30 @@ router.patch(
       "technician_notes",
       "billing_entered",
       "completed_at",
+      "customer_id",
+      "billing_tag",
     ];
+
+    // customer_id baru: lengkapi snapshot kosong dari data pelanggan
+    if (bodyNorm.customer_id) {
+      const snapshot = {
+        customer_name: bodyNorm.customer_name,
+        address: bodyNorm.address,
+        phone: bodyNorm.phone,
+        billing_tag: bodyNorm.billing_tag,
+      };
+      const { error: custError } = await resolveCustomerSnapshot(bodyNorm.customer_id, snapshot);
+      if (custError) {
+        fail(res, 400, custError);
+        return;
+      }
+      if (bodyNorm.customer_name === undefined && snapshot.customer_name) bodyNorm.customer_name = snapshot.customer_name;
+      if (bodyNorm.address === undefined && snapshot.address) bodyNorm.address = snapshot.address;
+      if (bodyNorm.phone === undefined && snapshot.phone) bodyNorm.phone = snapshot.phone;
+      if (!bodyNorm.billing_tag && snapshot.billing_tag) bodyNorm.billing_tag = snapshot.billing_tag;
+    }
+    if (bodyNorm.customer_id === "") bodyNorm.customer_id = null;
+    if (bodyNorm.billing_tag === "") bodyNorm.billing_tag = null;
 
     const setClauses: string[] = [];
     const params: unknown[] = [];
@@ -508,7 +586,17 @@ router.put(
       "technician_notes",
       "billing_entered",
       "completed_at",
+      "customer_id",
+      "billing_tag",
     ];
+    if (req.body.customer_id === undefined && req.body.customerId !== undefined) {
+      req.body.customer_id = req.body.customerId;
+    }
+    if (req.body.billing_tag === undefined && req.body.billingTag !== undefined) {
+      req.body.billing_tag = req.body.billingTag;
+    }
+    if (req.body.customer_id === "") req.body.customer_id = null;
+    if (req.body.billing_tag === "") req.body.billing_tag = null;
 
     const setClauses: string[] = [];
     const params: unknown[] = [];
